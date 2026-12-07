@@ -1,0 +1,192 @@
+name: Main CI and Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+concurrency:
+  group: main-release
+  cancel-in-progress: false
+
+jobs:
+  detect-source-change:
+    name: Detect source changes
+    runs-on: ubuntu-latest
+    outputs:
+      release: ${{ steps.changes.outputs.release }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect releasable source changes
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          release=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              cmd/*|go.mod|go.sum|Dockerfile)
+                release=true
+                break
+                ;;
+            esac
+          done < <(git diff --name-only -z "$BEFORE" "$AFTER")
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Helm lint
+    needs: detect-source-change
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+
+      - name: Lint chart
+        run: |
+          helm lint charts/livecheck -f examples/values.yaml
+          helm template livecheck charts/livecheck -f examples/values.yaml > /dev/null
+          helm lint charts/livecheck -f examples/values-daemon.yaml
+          helm template livecheck charts/livecheck -f examples/values-daemon.yaml > /dev/null
+
+  test:
+    name: Go tests
+    needs: detect-source-change
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run tests
+        run: go test ./...
+
+  publish:
+    name: Publish latest and release
+    needs: [detect-source-change, lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      packages: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Normalize GHCR image name
+        id: image
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          repository=$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "repository=$repository" >> "$GITHUB_OUTPUT"
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ steps.image.outputs.repository }}
+          tags: |
+            type=raw,value=latest
+            type=sha,format=long
+
+      - name: Calculate next version
+        id: version
+        if: needs.detect-source-change.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
+          if [[ -z "$latest" ]]; then
+            version="0.1.1"
+          else
+            if [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+            else
+              echo "Latest tag is not semver: $latest" >&2
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish latest image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Update chart metadata
+        if: needs.detect-source-change.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "s/^version:.*/version: ${VERSION}/" charts/livecheck/Chart.yaml
+          sed -i "s/^appVersion:.*/appVersion: \"${VERSION}\"/" charts/livecheck/Chart.yaml
+
+      - name: Create and push release tag
+        if: needs.detect-source-change.outputs.release == 'true'
+        run: |
+          version='${{ steps.version.outputs.version }}'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.norelease.github.com"
+          git diff -- charts/livecheck/Chart.yaml
+          git add charts/livecheck/Chart.yaml
+          git diff --cached --quiet || git commit -m "chore(release): v${version}"
+          git tag "v${version}"
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          remote_url=$(git remote get-url origin)
+          [[ "$remote_url" == https://* ]] || { echo "Release remote is not HTTPS" >&2; exit 1; }
+          git push origin "HEAD:main"
+          git push origin "v${version}"
+          gh workflow run release.yaml --ref "v${version}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

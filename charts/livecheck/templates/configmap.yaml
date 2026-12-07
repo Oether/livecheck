@@ -1,0 +1,12 @@
+{{- if not .Values.endpoints }}
+{{- fail "endpoints must contain at least one endpoint; configure endpoints in your Helm values" }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "livecheck.fullname" . }}-endpoints
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "livecheck.labels" . | nindent 4 }}
+data:
+  endpoints.json: {{ toPrettyJson .Values.endpoints | quote }}

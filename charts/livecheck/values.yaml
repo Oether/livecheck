@@ -1,0 +1,49 @@
+# cronjob runs once per schedule; daemon runs continuously every interval and can expose metrics.
+mode: cronjob
+
+schedule: "0 3 * * *"
+concurrencyPolicy: Forbid
+startingDeadlineSeconds: 300
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+
+image:
+  repository: ghcr.io/oether/livecheck
+  tag: ""
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+
+checker:
+  timeout: 10s
+  concurrency: 32
+
+# Replace or extend this smoke endpoint for your environment. It requires outbound HTTPS.
+endpoints:
+  - name: public-smoke-test
+    url: https://example.com/
+
+job:
+  backoffLimit: 1
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 86400
+
+# Daemon mode only: time between check passes.
+interval: 5m
+
+# Daemon mode only: serve Prometheus metrics and health on this port.
+metrics:
+  enabled: true
+  port: 9090
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    namespace: ""
+    labels: {}
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 16Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi

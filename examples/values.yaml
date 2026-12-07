@@ -1,0 +1,8 @@
+schedule: "0 3 * * *"
+
+endpoints:
+  - name: public-homepage
+    url: https://example.org/
+  - name: retired-page
+    url: https://example.org/retired-page
+    expectedStatus: 404

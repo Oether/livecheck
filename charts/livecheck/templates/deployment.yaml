@@ -1,0 +1,21 @@
+{{- if eq .Values.mode "daemon" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "livecheck.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "livecheck.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "livecheck.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- include "livecheck.podMetadata" . | nindent 6 }}
+    spec:
+      {{- include "livecheck.podSpec" . | nindent 6 }}
+{{- end }}
