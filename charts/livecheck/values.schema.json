@@ -45,6 +45,13 @@
         "concurrency": { "type": "integer", "minimum": 1 }
       }
     },
+    "logging": {
+      "type": "object",
+      "properties": {
+        "level": { "type": "string", "enum": ["debug", "info", "warn", "error", "off"] },
+        "format": { "type": "string", "enum": ["json", "text"] }
+      }
+    },
     "endpoints": {
       "type": "array",
       "minItems": 1,

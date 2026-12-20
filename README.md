@@ -31,7 +31,7 @@ helm upgrade --install livecheck ./charts/livecheck \
 
 The default schedule is daily at 03:00 according to the Kubernetes CronJob controller's time zone. Set `schedule` to any valid Kubernetes cron expression. `concurrencyPolicy` defaults to `Forbid`, preventing a new run from overlapping an unfinished run.
 
-Other chart settings include `image.repository`, `image.tag`, `image.pullPolicy`, `image.pullSecrets`, `checker.timeout`, `checker.concurrency`, `job.backoffLimit`, `job.activeDeadlineSeconds`, `job.ttlSecondsAfterFinished`, and `resources`.
+Other chart settings include `image.repository`, `image.tag`, `image.pullPolicy`, `image.pullSecrets`, `checker.timeout`, `checker.concurrency`, `logging.level`, `logging.format`, `job.backoffLimit`, `job.activeDeadlineSeconds`, `job.ttlSecondsAfterFinished`, and `resources`.
 
 ## Metrics (daemon mode)
 
@@ -51,6 +51,37 @@ The binary is the same in both modes; the flags are `--interval` (0 runs once an
 | `livecheck_last_run_duration_seconds` | gauge | none |
 
 `name` falls back to the URL when not set. Go runtime and process metrics are also exposed. Example alerts: `livecheck_endpoint_up == 0`, or a change in `livecheck_endpoint_response_size_bytes` over time.
+
+## Logging
+
+Operational logs are structured ([`log/slog`](https://pkg.go.dev/log/slog)) and written to standard error, so the JSON Lines results on standard output are unchanged. Configure them with environment variables (the chart sets them from `logging.level` and `logging.format`):
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `LIVECHECK_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `off` (alias `none`) | `info` |
+| `LIVECHECK_LOG_FORMAT` | `json`, `text` | `json` |
+
+- `debug`: every endpoint check, including passing ones.
+- `info`: startup, each completed run (`ok`, `checked`, `failed`, `skipped`, `duration_ms`), and shutdown.
+- `warn`: failed or skipped endpoints, with `name`, `url`, `status`, and `error`.
+- `error`: configuration, server, and output-write failures only.
+- `off`: no log output. Invalid values exit with status 2.
+
+JSON records have `time` (RFC 3339, UTC), `level`, `msg`, and attributes. For an OpenTelemetry Collector, parse them with the `filelog` receiver:
+
+```yaml
+receivers:
+  filelog:
+    include: [/var/log/pods/*/livecheck/*.log]
+    operators:
+      - type: container
+      - type: json_parser
+        parse_from: body
+        timestamp: { parse_from: attributes.time, layout_type: gotime, layout: "2006-01-02T15:04:05.999999999Z" }
+        severity: { parse_from: attributes.level }
+```
+
+Because stdout and stderr are both captured in the container log, filter records with `type` (results) or `level` (logs) when both are collected.
 
 ## Run locally
 

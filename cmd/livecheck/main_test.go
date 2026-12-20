@@ -159,7 +159,7 @@ func TestCancelledRunReportsSkippedEndpoints(t *testing.T) {
 
 	var output strings.Builder
 	endpoints := []endpoint{{Name: "a", URL: server.URL}, {Name: "b", URL: server.URL}}
-	if runPass(ctx, server.Client(), endpoints, 1, &output, nil) {
+	if runPass(ctx, server.Client(), endpoints, 1, &output, nil, discardLogger()) {
 		t.Fatal("runPass() = true, want false for a cancelled run")
 	}
 	lines := strings.Split(strings.TrimSpace(output.String()), "\n")
@@ -202,7 +202,7 @@ func TestMetricsEndpointExposesCheckResults(t *testing.T) {
 	defer shutdownServer(metricsServer)
 
 	endpoints := []endpoint{{Name: "good", URL: server.URL}, {Name: "bad", URL: server.URL + "/missing"}}
-	if runPass(context.Background(), server.Client(), endpoints, 2, io.Discard, collector) {
+	if runPass(context.Background(), server.Client(), endpoints, 2, io.Discard, collector, discardLogger()) {
 		t.Fatal("runPass() = true, want false because one endpoint returns 404")
 	}
 

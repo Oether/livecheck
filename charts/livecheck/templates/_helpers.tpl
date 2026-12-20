@@ -50,6 +50,11 @@ containers:
   - name: livecheck
     image: "{{ .Values.image.repository }}:{{ default .Chart.AppVersion .Values.image.tag }}"
     imagePullPolicy: {{ .Values.image.pullPolicy }}
+    env:
+      - name: LIVECHECK_LOG_LEVEL
+        value: {{ dig "level" "info" (default dict .Values.logging) | quote }}
+      - name: LIVECHECK_LOG_FORMAT
+        value: {{ dig "format" "json" (default dict .Values.logging) | quote }}
     args:
       - --endpoints-file=/etc/livecheck/endpoints.json
       - --timeout={{ .Values.checker.timeout }}

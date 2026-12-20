@@ -17,6 +17,12 @@ checker:
   timeout: 10s
   concurrency: 32
 
+# Log level: debug, info, warn, error, or off. Format: json (OTel-collector friendly) or text.
+# Logs go to stderr; endpoint results on stdout are unaffected.
+logging:
+  level: info
+  format: json
+
 # Replace or extend this smoke endpoint for your environment. It requires outbound HTTPS.
 endpoints:
   - name: public-smoke-test

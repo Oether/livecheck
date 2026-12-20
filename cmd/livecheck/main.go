@@ -7,7 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -73,6 +73,11 @@ func run(arguments []string, output io.Writer) int {
 }
 
 func runWithContext(ctx context.Context, arguments []string, output io.Writer) int {
+	return runApp(ctx, arguments, output, os.Stderr, os.Getenv)
+}
+
+// runApp keeps stdout (output) for result records and sends logs to logOutput.
+func runApp(ctx context.Context, arguments []string, output, logOutput io.Writer, getenv func(string) string) int {
 	flags := flag.NewFlagSet("livecheck", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	endpointsFile := flags.String("endpoints-file", "/etc/livecheck/endpoints.json", "JSON file containing endpoints")
@@ -100,11 +105,23 @@ func runWithContext(ctx context.Context, arguments []string, output io.Writer) i
 		return 2
 	}
 
-	endpoints, err := loadEndpoints(*endpointsFile)
+	logger, err := loggerFromEnv(getenv, logOutput)
 	if err != nil {
-		log.Printf("load endpoints: %v", err)
+		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+
+	endpoints, err := loadEndpoints(*endpointsFile)
+	if err != nil {
+		logger.Error("load endpoints failed", "error", err, "file", *endpointsFile)
+		return 2
+	}
+	mode := "once"
+	if *interval > 0 {
+		mode = "daemon"
+	}
+	logger.Info("starting", "mode", mode, "endpoints", len(endpoints), "timeout", timeout.String(),
+		"concurrency", *concurrency, "interval", interval.String())
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = *concurrency
@@ -119,7 +136,7 @@ func runWithContext(ctx context.Context, arguments []string, output io.Writer) i
 	defer transport.CloseIdleConnections()
 
 	if *interval == 0 {
-		if runPass(ctx, client, endpoints, *concurrency, output, nil) {
+		if runPass(ctx, client, endpoints, *concurrency, output, nil, logger) {
 			return 0
 		}
 		return 1
@@ -129,20 +146,21 @@ func runWithContext(ctx context.Context, arguments []string, output io.Writer) i
 	if *metricsAddr != "" {
 		server, address, err := startMetricsServer(*metricsAddr, collector.registry)
 		if err != nil {
-			log.Printf("start metrics server: %v", err)
+			logger.Error("start metrics server failed", "error", err, "addr", *metricsAddr)
 			return 2
 		}
-		log.Printf("serving metrics on %s", address)
+		logger.Info("serving metrics", "addr", address)
 		defer shutdownServer(server)
 	}
-	runDaemon(ctx, client, endpoints, *concurrency, *interval, output, collector)
+	runDaemon(ctx, client, endpoints, *concurrency, *interval, output, collector, logger)
+	logger.Info("shutting down")
 	return 0
 }
 
 // runDaemon repeats checks until ctx is cancelled; failures are reported through output and metrics.
-func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, interval time.Duration, output io.Writer, collector *metrics) {
+func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, interval time.Duration, output io.Writer, collector *metrics, logger *slog.Logger) {
 	for {
-		runPass(ctx, client, endpoints, concurrency, output, collector)
+		runPass(ctx, client, endpoints, concurrency, output, collector, logger)
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
@@ -154,7 +172,7 @@ func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, c
 }
 
 // runPass checks every endpoint once, writes JSON Lines to output, and reports whether all passed.
-func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, output io.Writer, collector *metrics) bool {
+func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, output io.Writer, collector *metrics, logger *slog.Logger) bool {
 	start := time.Now()
 	results := runEndpoints(ctx, client, endpoints, concurrency)
 
@@ -162,14 +180,22 @@ func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, con
 	encoder.SetEscapeHTML(false)
 	ok := ctx.Err() == nil
 	var summary summaryRecord
+	failed := 0
 	for _, result := range results {
 		record := endpointRecordFor(result)
+		attrs := []any{"name", result.Name, "url", result.URL, "status", result.Status,
+			"latency_ms", record.LatencyMillis, "response_bytes", record.ResponseBytes}
 		switch record.Result {
 		case resultSkipped:
 			summary.EndpointsSkipped++
 			ok = false
+			logger.Warn("endpoint skipped", "name", result.Name, "url", result.URL, "error", record.Error)
 		case resultFail:
+			failed++
 			ok = false
+			logger.Warn("endpoint check failed", append(attrs, "error", record.Error)...)
+		default:
+			logger.Debug("endpoint check passed", attrs...)
 		}
 		if result.Attempted {
 			summary.EndpointsChecked++
@@ -177,17 +203,20 @@ func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, con
 			collector.observeEndpoint(result, record.Result)
 		}
 		if err := encoder.Encode(record); err != nil {
-			log.Printf("write result: %v", err)
+			logger.Error("write result failed", "error", err)
 			ok = false
 		}
 	}
 	summary.Type = "summary"
 	summary.TotalResponseSize = formatSize(summary.TotalResponseBytes)
 	if err := encoder.Encode(summary); err != nil {
-		log.Printf("write summary: %v", err)
+		logger.Error("write summary failed", "error", err)
 		ok = false
 	}
-	collector.observeRun(time.Since(start), ok)
+	elapsed := time.Since(start)
+	collector.observeRun(elapsed, ok)
+	logger.Info("run completed", "ok", ok, "checked", summary.EndpointsChecked, "failed", failed,
+		"skipped", summary.EndpointsSkipped, "duration_ms", elapsed.Milliseconds())
 	return ok
 }
 
