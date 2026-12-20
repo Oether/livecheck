@@ -18,7 +18,7 @@ checker:
   concurrency: 32
 
 # Log level: debug, info, warn, error, or off. Format: json (OTel-collector friendly) or text.
-# Logs go to stderr; endpoint results on stdout are unaffected.
+# All output is structured and goes to stdout; off silences it.
 logging:
   level: info
   format: json

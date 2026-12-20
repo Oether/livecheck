@@ -16,16 +16,23 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: levelOff}))
 }
 
+func jsonLogger(w io.Writer) *slog.Logger {
+	logger, err := newLogger(w, slog.LevelInfo, "json")
+	if err != nil {
+		panic(err)
+	}
+	return logger
+}
+
 func TestParseLevel(t *testing.T) {
 	tests := map[string]slog.Level{
 		"":        slog.LevelInfo,
 		"info":    slog.LevelInfo,
 		" DEBUG ": slog.LevelDebug,
 		"warn":    slog.LevelWarn,
-		"warning": slog.LevelWarn,
 		"error":   slog.LevelError,
 		"off":     levelOff,
-		"None":    levelOff,
+		" OFF ":   levelOff,
 	}
 	for input, want := range tests {
 		got, err := parseLevel(input)
@@ -33,8 +40,10 @@ func TestParseLevel(t *testing.T) {
 			t.Errorf("parseLevel(%q) = %v, %v; want %v", input, got, err, want)
 		}
 	}
-	if _, err := parseLevel("verbose"); err == nil {
-		t.Error("parseLevel(verbose) error = nil, want error")
+	for _, invalid := range []string{"verbose", "none", "warning"} {
+		if _, err := parseLevel(invalid); err == nil {
+			t.Errorf("parseLevel(%q) error = nil, want error", invalid)
+		}
 	}
 }
 
@@ -45,119 +54,129 @@ func TestLoggerFromEnvRejectsInvalidFormat(t *testing.T) {
 	}
 }
 
-func runWithEnv(t *testing.T, env map[string]string, endpoints []endpoint) (code int, stdout, stderr string) {
+func runWithEnv(t *testing.T, env map[string]string, endpoints []endpoint) (code int, output string) {
 	t.Helper()
 	path := writeEndpoints(t, endpoints)
-	var out, logs bytes.Buffer
-	code = runApp(context.Background(), []string{"--endpoints-file=" + path}, &out, &logs, func(k string) string { return env[k] })
-	return code, out.String(), logs.String()
+	var out bytes.Buffer
+	code = runApp(context.Background(), []string{"--endpoints-file=" + path}, &out, func(k string) string { return env[k] })
+	return code, out.String()
 }
 
 func TestLogLevelFiltering(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
-	endpoints := []endpoint{{Name: "bad", URL: server.URL}}
+	failing := []endpoint{{Name: "bad", URL: server.URL}}
 
 	tests := []struct {
-		level     string
-		wantEmpty bool
-		want      []string
-		avoid     []string
+		level string
+		want  []string
+		avoid []string
 	}{
-		{level: "off", wantEmpty: true},
-		{level: "error", wantEmpty: true},
-		{level: "warn", want: []string{`"level":"WARN"`, "endpoint check failed"}, avoid: []string{"run completed", "starting"}},
-		{level: "info", want: []string{"starting", "run completed", "endpoint check failed"}},
-		{level: "debug", want: []string{"starting", "run completed"}},
+		{level: "off"},
+		{level: "error"},
+		{level: "warn", want: []string{`"level":"WARN"`, `"msg":"endpoint check"`, `"msg":"run summary"`}, avoid: []string{`"msg":"starting"`}},
+		{level: "info", want: []string{`"msg":"starting"`, `"msg":"endpoint check"`, `"msg":"run summary"`}},
+		{level: "debug", want: []string{`"msg":"starting"`, `"msg":"run summary"`}},
 	}
 	for _, test := range tests {
 		t.Run(test.level, func(t *testing.T) {
-			code, _, logs := runWithEnv(t, map[string]string{envLogLevel: test.level}, endpoints)
+			code, output := runWithEnv(t, map[string]string{envLogLevel: test.level}, failing)
 			if code != 1 {
 				t.Fatalf("code = %d, want 1", code)
 			}
-			if test.wantEmpty && logs != "" {
-				t.Fatalf("logs = %q, want none", logs)
+			if len(test.want) == 0 && output != "" {
+				t.Fatalf("output = %q, want none", output)
 			}
 			for _, want := range test.want {
-				if !strings.Contains(logs, want) {
-					t.Errorf("logs missing %q: %s", want, logs)
+				if !strings.Contains(output, want) {
+					t.Errorf("output missing %q: %s", want, output)
 				}
 			}
 			for _, avoid := range test.avoid {
-				if strings.Contains(logs, avoid) {
-					t.Errorf("logs contain %q: %s", avoid, logs)
+				if strings.Contains(output, avoid) {
+					t.Errorf("output contains %q: %s", avoid, output)
 				}
 			}
 		})
 	}
 }
 
-func TestDebugLogsPassingEndpoints(t *testing.T) {
+func TestPassingRunIsInfoAndHiddenAtWarn(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	defer server.Close()
-	_, _, logs := runWithEnv(t, map[string]string{envLogLevel: "debug"}, []endpoint{{URL: server.URL}})
-	if !strings.Contains(logs, "endpoint check passed") {
-		t.Fatalf("logs = %s, want debug record for passing endpoint", logs)
+	passing := []endpoint{{URL: server.URL}}
+
+	_, output := runWithEnv(t, nil, passing)
+	for _, want := range []string{`"level":"INFO"`, `"msg":"endpoint check"`, `"result":"pass"`, `"ok":true`} {
+		if !strings.Contains(output, want) {
+			t.Errorf("output missing %q: %s", want, output)
+		}
 	}
-	_, _, logs = runWithEnv(t, nil, []endpoint{{URL: server.URL}})
-	if strings.Contains(logs, "endpoint check passed") {
-		t.Fatalf("logs = %s, debug record must be hidden at default level", logs)
+	if _, output = runWithEnv(t, map[string]string{envLogLevel: "warn"}, passing); output != "" {
+		t.Fatalf("output = %q, want none for a passing run at warn", output)
 	}
 }
 
-func TestLogsAreJSONByDefaultAndTextOnRequest(t *testing.T) {
+func TestOutputIsStructuredJSONByDefaultAndTextOnRequest(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
-	endpoints := []endpoint{{Name: "bad", URL: server.URL}}
+	failing := []endpoint{{Name: "bad", URL: server.URL}}
 
-	_, _, logs := runWithEnv(t, nil, endpoints)
-	lines := strings.Split(strings.TrimSpace(logs), "\n")
-	for _, line := range lines {
+	_, output := runWithEnv(t, nil, failing)
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
 		var record map[string]any
 		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line %q is not JSON: %v", line, err)
+			t.Fatalf("line %q is not JSON: %v", line, err)
 		}
 		for _, key := range []string{"time", "level", "msg"} {
 			if _, ok := record[key]; !ok {
-				t.Errorf("log line %q missing %q", line, key)
+				t.Errorf("line %q missing %q", line, key)
 			}
 		}
 	}
 
-	_, _, logs = runWithEnv(t, map[string]string{envLogFormat: "text"}, endpoints)
-	if !strings.Contains(logs, "level=INFO msg=starting") {
-		t.Fatalf("logs = %s, want slog text format", logs)
+	_, output = runWithEnv(t, map[string]string{envLogFormat: "text"}, failing)
+	for _, want := range []string{"level=INFO msg=starting", "level=WARN msg=\"endpoint check\"", "result=fail"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("output missing %q: %s", want, output)
+		}
 	}
 }
 
-func TestLoggingDoesNotChangeStdout(t *testing.T) {
+func TestRecordFieldsAndLevelOffSilencesAll(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
-	endpoints := []endpoint{{URL: server.URL, ExpectedStatus: http.StatusNotFound}}
+	endpoints := []endpoint{{Name: "gone", URL: server.URL, ExpectedStatus: http.StatusNotFound}}
 
-	_, off, _ := runWithEnv(t, map[string]string{envLogLevel: "off"}, endpoints)
-	_, debug, _ := runWithEnv(t, map[string]string{envLogLevel: "debug"}, endpoints)
-	var offRecord, debugRecord endpointRecord
-	first, _, _ := strings.Cut(off, "\n")
-	second, _, _ := strings.Cut(debug, "\n")
-	if err := json.Unmarshal([]byte(first), &offRecord); err != nil {
-		t.Fatal(err)
+	_, output := runWithEnv(t, nil, endpoints)
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, record)
 	}
-	if err := json.Unmarshal([]byte(second), &debugRecord); err != nil {
-		t.Fatal(err)
+	if len(records) != 3 || records[0]["msg"] != "starting" {
+		t.Fatalf("output = %q, want a starting record, one endpoint record and a summary", output)
 	}
-	if offRecord.Result != resultPass || debugRecord.Result != resultPass || offRecord.Type != "endpoint" {
-		t.Fatalf("stdout records differ: %q vs %q", first, second)
+	endpointRec, summary := records[1], records[2]
+	if endpointRec["type"] != "endpoint" || endpointRec["name"] != "gone" || endpointRec["result"] != "pass" || endpointRec["status"] != float64(404) {
+		t.Fatalf("endpoint record = %v, want a passing record with name and status", endpointRec)
 	}
-	if strings.Count(off, "\n") != 2 || strings.Count(debug, "\n") != 2 {
-		t.Fatalf("stdout must contain one endpoint record and one summary; got %q and %q", off, debug)
+	if summary["type"] != "summary" || summary["endpoints_checked"] != float64(1) || summary["ok"] != true {
+		t.Fatalf("summary = %v, want one checked endpoint and ok", summary)
+	}
+
+	code, output := runWithEnv(t, map[string]string{envLogLevel: "off"}, []endpoint{{URL: server.URL}})
+	if code != 1 || output != "" {
+		t.Fatalf("code = %d, output = %q; want exit 1 and no output", code, output)
 	}
 }
 
 func TestInvalidLogEnvExitsWithUsageError(t *testing.T) {
-	code, out, _ := runWithEnv(t, map[string]string{envLogLevel: "loud"}, []endpoint{{URL: "https://example.test"}})
-	if code != 2 || out != "" {
-		t.Fatalf("code = %d, stdout = %q; want 2 and no output", code, out)
+	code, output := runWithEnv(t, map[string]string{envLogLevel: "loud"}, []endpoint{{URL: "https://example.test"}})
+	if code != 2 || output != "" {
+		t.Fatalf("code = %d, output = %q; want 2 and no output", code, output)
 	}
 }

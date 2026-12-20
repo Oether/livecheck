@@ -22,11 +22,11 @@ func parseLevel(value string) (slog.Level, error) {
 		return slog.LevelDebug, nil
 	case "", "info":
 		return slog.LevelInfo, nil
-	case "warn", "warning":
+	case "warn":
 		return slog.LevelWarn, nil
 	case "error":
 		return slog.LevelError, nil
-	case "off", "none":
+	case "off":
 		return levelOff, nil
 	}
 	return 0, fmt.Errorf("%s must be one of debug, info, warn, error, off; got %q", envLogLevel, value)

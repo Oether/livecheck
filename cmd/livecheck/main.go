@@ -50,10 +50,13 @@ type endpointRecord struct {
 
 type summaryRecord struct {
 	Type               string `json:"type"`
+	OK                 bool   `json:"ok"`
 	EndpointsChecked   int    `json:"endpoints_checked"`
+	EndpointsFailed    int    `json:"endpoints_failed"`
 	EndpointsSkipped   int    `json:"endpoints_skipped"`
 	TotalResponseBytes int64  `json:"total_response_size_bytes"`
 	TotalResponseSize  string `json:"total_response_size"`
+	DurationMillis     int64  `json:"duration_ms"`
 }
 
 const (
@@ -73,11 +76,11 @@ func run(arguments []string, output io.Writer) int {
 }
 
 func runWithContext(ctx context.Context, arguments []string, output io.Writer) int {
-	return runApp(ctx, arguments, output, os.Stderr, os.Getenv)
+	return runApp(ctx, arguments, output, os.Getenv)
 }
 
-// runApp keeps stdout (output) for result records and sends logs to logOutput.
-func runApp(ctx context.Context, arguments []string, output, logOutput io.Writer, getenv func(string) string) int {
+// runApp writes every record, results and operational logs alike, to output.
+func runApp(ctx context.Context, arguments []string, output io.Writer, getenv func(string) string) int {
 	flags := flag.NewFlagSet("livecheck", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	endpointsFile := flags.String("endpoints-file", "/etc/livecheck/endpoints.json", "JSON file containing endpoints")
@@ -105,7 +108,7 @@ func runApp(ctx context.Context, arguments []string, output, logOutput io.Writer
 		return 2
 	}
 
-	logger, err := loggerFromEnv(getenv, logOutput)
+	logger, err := loggerFromEnv(getenv, output)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -136,7 +139,7 @@ func runApp(ctx context.Context, arguments []string, output, logOutput io.Writer
 	defer transport.CloseIdleConnections()
 
 	if *interval == 0 {
-		if runPass(ctx, client, endpoints, *concurrency, output, nil, logger) {
+		if runPass(ctx, client, endpoints, *concurrency, nil, logger) {
 			return 0
 		}
 		return 1
@@ -152,15 +155,15 @@ func runApp(ctx context.Context, arguments []string, output, logOutput io.Writer
 		logger.Info("serving metrics", "addr", address)
 		defer shutdownServer(server)
 	}
-	runDaemon(ctx, client, endpoints, *concurrency, *interval, output, collector, logger)
+	runDaemon(ctx, client, endpoints, *concurrency, *interval, collector, logger)
 	logger.Info("shutting down")
 	return 0
 }
 
-// runDaemon repeats checks until ctx is cancelled; failures are reported through output and metrics.
-func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, interval time.Duration, output io.Writer, collector *metrics, logger *slog.Logger) {
+// runDaemon repeats checks until ctx is cancelled; failures are reported through logger and metrics.
+func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, interval time.Duration, collector *metrics, logger *slog.Logger) {
 	for {
-		runPass(ctx, client, endpoints, concurrency, output, collector, logger)
+		runPass(ctx, client, endpoints, concurrency, collector, logger)
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
@@ -171,53 +174,78 @@ func runDaemon(ctx context.Context, client *http.Client, endpoints []endpoint, c
 	}
 }
 
-// runPass checks every endpoint once, writes JSON Lines to output, and reports whether all passed.
-func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, output io.Writer, collector *metrics, logger *slog.Logger) bool {
+// runPass checks every endpoint once, logs one record per endpoint plus a summary, and reports whether all passed.
+func runPass(ctx context.Context, client *http.Client, endpoints []endpoint, concurrency int, collector *metrics, logger *slog.Logger) bool {
 	start := time.Now()
-	results := runEndpoints(ctx, client, endpoints, concurrency)
+	checks := runEndpoints(ctx, client, endpoints, concurrency)
 
-	encoder := json.NewEncoder(output)
-	encoder.SetEscapeHTML(false)
 	ok := ctx.Err() == nil
 	var summary summaryRecord
-	failed := 0
-	for _, result := range results {
+	for _, result := range checks {
 		record := endpointRecordFor(result)
-		attrs := []any{"name", result.Name, "url", result.URL, "status", result.Status,
-			"latency_ms", record.LatencyMillis, "response_bytes", record.ResponseBytes}
+		level := slog.LevelInfo
 		switch record.Result {
 		case resultSkipped:
 			summary.EndpointsSkipped++
 			ok = false
-			logger.Warn("endpoint skipped", "name", result.Name, "url", result.URL, "error", record.Error)
+			level = slog.LevelWarn
 		case resultFail:
-			failed++
+			summary.EndpointsFailed++
 			ok = false
-			logger.Warn("endpoint check failed", append(attrs, "error", record.Error)...)
-		default:
-			logger.Debug("endpoint check passed", attrs...)
+			level = slog.LevelWarn
 		}
 		if result.Attempted {
 			summary.EndpointsChecked++
 			summary.TotalResponseBytes += result.BodyBytes
 			collector.observeEndpoint(result, record.Result)
 		}
-		if err := encoder.Encode(record); err != nil {
-			logger.Error("write result failed", "error", err)
-			ok = false
-		}
+		logger.LogAttrs(ctx, level, "endpoint check", record.attrs()...)
 	}
 	summary.Type = "summary"
+	summary.OK = ok
 	summary.TotalResponseSize = formatSize(summary.TotalResponseBytes)
-	if err := encoder.Encode(summary); err != nil {
-		logger.Error("write summary failed", "error", err)
-		ok = false
-	}
 	elapsed := time.Since(start)
+	summary.DurationMillis = elapsed.Milliseconds()
 	collector.observeRun(elapsed, ok)
-	logger.Info("run completed", "ok", ok, "checked", summary.EndpointsChecked, "failed", failed,
-		"skipped", summary.EndpointsSkipped, "duration_ms", elapsed.Milliseconds())
+	level := slog.LevelInfo
+	if !ok {
+		level = slog.LevelWarn
+	}
+	logger.LogAttrs(ctx, level, "run summary", summary.attrs()...)
 	return ok
+}
+
+func (r endpointRecord) attrs() []slog.Attr {
+	attrs := []slog.Attr{slog.String("type", r.Type)}
+	if r.Name != "" {
+		attrs = append(attrs, slog.String("name", r.Name))
+	}
+	attrs = append(attrs, slog.String("url", r.URL), slog.String("expected_status", r.ExpectedStatus))
+	if r.Status != 0 {
+		attrs = append(attrs, slog.Int("status", r.Status))
+	}
+	if r.RedirectLocation != "" {
+		attrs = append(attrs, slog.String("redirect_location", r.RedirectLocation))
+	}
+	attrs = append(attrs, slog.String("result", r.Result), slog.Int64("latency_ms", r.LatencyMillis),
+		slog.Int64("response_size_bytes", r.ResponseBytes), slog.String("response_size", r.ResponseSize))
+	if r.Error != "" {
+		attrs = append(attrs, slog.String("error", r.Error))
+	}
+	return attrs
+}
+
+func (s summaryRecord) attrs() []slog.Attr {
+	return []slog.Attr{
+		slog.String("type", s.Type),
+		slog.Bool("ok", s.OK),
+		slog.Int("endpoints_checked", s.EndpointsChecked),
+		slog.Int("endpoints_failed", s.EndpointsFailed),
+		slog.Int("endpoints_skipped", s.EndpointsSkipped),
+		slog.Int64("total_response_size_bytes", s.TotalResponseBytes),
+		slog.String("total_response_size", s.TotalResponseSize),
+		slog.Int64("duration_ms", s.DurationMillis),
+	}
 }
 
 func loadEndpoints(path string) ([]endpoint, error) {

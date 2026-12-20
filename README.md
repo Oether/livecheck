@@ -2,7 +2,7 @@
 
 Livecheck runs scheduled HTTP requests against endpoints configured in Helm values. By default, the chart probes `https://example.com/` as a basic smoke test, so a first install works without custom values in clusters with outbound HTTPS access. Replace it with endpoints relevant to your environment. It is not a Kubernetes pod liveness or readiness probe.
 
-Each invocation performs one run and exits. Individual endpoint results are written to standard output as JSON Lines, including the endpoint name, URL, actual and expected status, result, latency, exact response body size in bytes, and a human-readable size. The final JSON line is a summary with the number of endpoints attempted and combined response-body size. If a run is interrupted (for example by SIGTERM), endpoints that were never attempted are reported with `result: skipped` and counted in `endpoints_skipped`, and the run exits nonzero. Response bodies are streamed and discarded rather than retained. A request error, body-read error, or unexpected status makes the process exit nonzero, so Kubernetes marks the Job as failed.
+Each invocation performs one run and exits. Individual endpoint results are written to standard output as structured JSON Lines records (see [Logging](#logging)), including the endpoint name, URL, actual and expected status, result, latency, exact response body size in bytes, and a human-readable size. The final JSON line is a summary with the number of endpoints attempted and combined response-body size. If a run is interrupted (for example by SIGTERM), endpoints that were never attempted are reported with `result: skipped` and counted in `endpoints_skipped`, and the run exits nonzero. Response bodies are streamed and discarded rather than retained. A request error, body-read error, or unexpected status makes the process exit nonzero, so Kubernetes marks the Job as failed.
 
 ## Configure and install
 
@@ -54,20 +54,20 @@ The binary is the same in both modes; the flags are `--interval` (0 runs once an
 
 ## Logging
 
-Operational logs are structured ([`log/slog`](https://pkg.go.dev/log/slog)) and written to standard error, so the JSON Lines results on standard output are unchanged. Configure them with environment variables (the chart sets them from `logging.level` and `logging.format`):
+Everything livecheck reports is a structured record ([`log/slog`](https://pkg.go.dev/log/slog)) written to a single stream, standard output, with `time` (RFC 3339, UTC), `level`, `msg`, and attributes. Record kinds:
+
+- `msg: endpoint check` (`type: endpoint`): one per endpoint, `info` when it passes and `warn` when it fails or is skipped.
+- `msg: run summary` (`type: summary`): one per run with `ok`, `endpoints_checked`, `endpoints_failed`, `endpoints_skipped`, response size, and `duration_ms`; `info` when the run passes and `warn` otherwise.
+- `msg: starting`, `serving metrics`, and `shutting down` at `info`, and failures to load endpoints or start the metrics server at `error`.
+
+Configure them with environment variables (the chart sets them from `logging.level` and `logging.format`):
 
 | Variable | Values | Default |
 | --- | --- | --- |
-| `LIVECHECK_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `off` (alias `none`) | `info` |
+| `LIVECHECK_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `off` | `info` |
 | `LIVECHECK_LOG_FORMAT` | `json`, `text` | `json` |
 
-- `debug`: every endpoint check, including passing ones.
-- `info`: startup, each completed run (`ok`, `checked`, `failed`, `skipped`, `duration_ms`), and shutdown.
-- `warn`: failed or skipped endpoints, with `name`, `url`, `status`, and `error`.
-- `error`: configuration, server, and output-write failures only.
-- `off`: no log output. Invalid values exit with status 2.
-
-JSON records have `time` (RFC 3339, UTC), `level`, `msg`, and attributes. For an OpenTelemetry Collector, parse them with the `filelog` receiver:
+`warn` keeps only failures, `error` keeps only startup errors, and `off` prints nothing; the exit code and metrics still report failures. Invalid values and invalid flags exit with status 2 and an error message on standard error. For an OpenTelemetry Collector, parse the records with the `filelog` receiver:
 
 ```yaml
 receivers:
@@ -81,7 +81,7 @@ receivers:
         severity: { parse_from: attributes.level }
 ```
 
-Because stdout and stderr are both captured in the container log, filter records with `type` (results) or `level` (logs) when both are collected.
+Filter records with `type` (`endpoint` or `summary`) or `msg` when you need only one kind.
 
 ## Run locally
 
